@@ -298,6 +298,7 @@ struct Present {
 	double                               window_ms      = 0;
 	uint32_t                             window_samples = 0;
 	uint64_t                             window_frames  = 0;
+	uint64_t                             window_stale   = 0; // presents the model skipped for stale inputs
 	std::chrono::steady_clock::time_point next_report {};
 };
 Present g_present;
@@ -526,13 +527,15 @@ void CollectTiming(GraphicContext& graphics, uint32_t slot) {
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now >= p.next_report) {
 		p.next_report = now + std::chrono::seconds(5);
-		std::printf("NHL27DLSS5 ms=%.2f frames=%llu in 5 s\n",
+		std::printf("NHL27DLSS5 ms=%.2f frames=%llu in 5 s stale_skips=%llu\n",
 		            p.window_samples != 0 ? p.window_ms / p.window_samples : 0.0,
-		            static_cast<unsigned long long>(p.window_frames));
+		            static_cast<unsigned long long>(p.window_frames),
+		            static_cast<unsigned long long>(p.window_stale));
 		std::fflush(stdout);
 		p.window_ms      = 0;
 		p.window_samples = 0;
 		p.window_frames  = 0;
+		p.window_stale   = 0;
 	}
 }
 
@@ -658,6 +661,25 @@ static bool HdrAllowed() {
 	return allowed;
 }
 
+// KYTY_DLSS5_MAX_STALE=N (experimental): how many presents in a row may go by without new Super Resolution
+// inputs before the model is skipped (default 3, dlss5Math.h). Larger = the model keeps running through the
+// gaps of replays and cutscenes on the last depth and motion, instead of switching between the model's
+// picture and the raw one (each skip also clears the model's history). Menus still skip once it runs out.
+static uint32_t MaxStale() {
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_DLSS5_MAX_STALE");
+		if (text == nullptr || text[0] == '\0') return Dlss5Math::kMaxPresentsWithoutInputs;
+		char*      end    = nullptr;
+		const auto parsed = std::strtol(text, &end, 10);
+		if (end == text || *end != '\0' || parsed < 0) return Dlss5Math::kMaxPresentsWithoutInputs;
+		const auto limit = static_cast<uint32_t>(std::min<long>(parsed, 600));
+		std::printf("NHL27DLSS5 status=max-stale presents=%u\n", limit);
+		std::fflush(stdout);
+		return limit;
+	}();
+	return value;
+}
+
 PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const PresentSource& source) {
 	if (!Active()) return {};
 	auto& p = g_present;
@@ -736,7 +758,9 @@ PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const
 		++p.presents_since_new;
 	}
 	p.reset_next = p.reset_next || reset;
-	if (!Dlss5Math::InputsFresh(p.presents_since_new) || (source.hdr && !HdrAllowed()) || source.blank) {
+	const bool stale = p.presents_since_new > MaxStale();
+	if (stale && !source.blank && !(source.hdr && !HdrAllowed())) ++p.window_stale;
+	if (stale || (source.hdr && !HdrAllowed()) || source.blank) {
 		p.reset_next = true;
 		return {};
 	}
