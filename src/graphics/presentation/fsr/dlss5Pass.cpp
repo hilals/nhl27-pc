@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/bindEpoch.h"
 #include "graphics/presentation/fsr/dlss5Math.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -24,6 +25,9 @@
 #include "nvsdk_ngx_helpers_vk.h"
 #include "nvsdk_ngx_params.h"
 #include "nvsdk_ngx_vk.h"
+
+#include "gpu_blit_shaders/gpu_dlss5_hdr_post_spv.h"
+#include "gpu_blit_shaders/gpu_dlss5_hdr_pre_spv.h"
 #else
 #define KYTY_DLSS5_PASS 0
 #endif
@@ -271,6 +275,17 @@ struct Present {
 	bool                  reset_next          = true;
 	bool                  format_skip_logged  = false;
 	bool                  hdr_skip_logged     = false;
+	// HDR10 pictures (KYTY_DLSS5_HDR=1, gpu_dlss5_hdr.comp): the PQ picture is shrunk into hdr_stage, tone-mapped
+	// to an SDR-looking input for the model (hdr_pre), and the model's result is put back to HDR10 (hdr_post).
+	OwnedImage            hdr_stage;
+	VkDescriptorSetLayout hdr_descriptors     = VK_NULL_HANDLE;
+	VkPipelineLayout      hdr_layout          = VK_NULL_HANDLE;
+	VkPipeline            hdr_pre             = VK_NULL_HANDLE;
+	VkPipeline            hdr_post            = VK_NULL_HANDLE;
+	bool                  hdr_ready           = false;
+	bool                  hdr_failed          = false;
+	float                 hdr_paper_nits      = 203.0f;
+	float                 hdr_knee            = 0.8f;
 	VkFormat              filter_format       = VK_FORMAT_UNDEFINED;
 	bool                  filter_linear       = false;
 	uint64_t              frames              = 0;
@@ -283,6 +298,7 @@ struct Present {
 	double                               window_ms      = 0;
 	uint32_t                             window_samples = 0;
 	uint64_t                             window_frames  = 0;
+	uint64_t                             window_stale   = 0; // presents the model skipped for stale inputs
 	std::chrono::steady_clock::time_point next_report {};
 };
 Present g_present;
@@ -384,6 +400,120 @@ VkFilter CopyFilter(GraphicContext& graphics, VkFormat format, VkExtent2D from, 
 	return true;
 }
 
+float EnvFloat(const char* name, float fallback, float low, float high) {
+	const char* value = std::getenv(name);
+	if (value == nullptr) return fallback;
+	char*      end    = nullptr;
+	const auto parsed = std::strtof(value, &end);
+	return end == value || *end != '\0' || !(parsed == parsed) ? fallback : std::min(std::max(parsed, low), high);
+}
+
+VkShaderModule HdrShader(VkDevice device, const uint32_t* code, size_t bytes) {
+	VkShaderModuleCreateInfo info {};
+	info.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	info.codeSize = bytes;
+	info.pCode    = code;
+	VkShaderModule module = VK_NULL_HANDLE;
+	return Vk().vkCreateShaderModule(device, &info, nullptr, &module) == VK_SUCCESS ? module : VK_NULL_HANDLE;
+}
+
+// The HDR10 helpers, once: the staging image and the two compute pipelines. False (and no more tries) when
+// something is missing; the pass then shows the picture as it is, without the model.
+bool EnsureHdr(GraphicContext& graphics) {
+	auto& p = g_present;
+	if (p.hdr_ready) return true;
+	if (p.hdr_failed) return false;
+	p.hdr_failed          = true;
+	const auto device     = static_cast<VkDevice>(graphics.device);
+	const auto fail       = [](const char* what) {
+        std::printf("NHL27DLSS5 status=hdr-unavailable reason=%s\n", what);
+        std::fflush(stdout);
+        return false;
+	};
+	if (!CreateImage(graphics, kWorkingFormat, p.size, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+	                 p.hdr_stage)) {
+		return fail("staging image");
+	}
+	std::array<VkDescriptorSetLayoutBinding, 2> bindings {};
+	bindings[0].binding         = 0;
+	bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[1]                 = bindings[0];
+	bindings[1].binding         = 1;
+	bindings[1].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	VkDescriptorSetLayoutCreateInfo descriptors {};
+	descriptors.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	descriptors.flags        = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+	descriptors.bindingCount = static_cast<uint32_t>(bindings.size());
+	descriptors.pBindings    = bindings.data();
+	if (Vk().vkCreateDescriptorSetLayout(device, &descriptors, nullptr, &p.hdr_descriptors) != VK_SUCCESS) {
+		return fail("descriptor layout");
+	}
+	const VkPushConstantRange constants {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+	VkPipelineLayoutCreateInfo layout {};
+	layout.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	layout.setLayoutCount         = 1;
+	layout.pSetLayouts            = &p.hdr_descriptors;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges    = &constants;
+	if (Vk().vkCreatePipelineLayout(device, &layout, nullptr, &p.hdr_layout) != VK_SUCCESS) {
+		return fail("pipeline layout");
+	}
+	const VkShaderModule pre  = HdrShader(device, GPU_DLSS5_HDR_PRE_SPV, sizeof(GPU_DLSS5_HDR_PRE_SPV));
+	const VkShaderModule post = HdrShader(device, GPU_DLSS5_HDR_POST_SPV, sizeof(GPU_DLSS5_HDR_POST_SPV));
+	if (pre == VK_NULL_HANDLE || post == VK_NULL_HANDLE) return fail("shader module");
+	bool ok = true;
+	for (const auto& [module, target]: {std::pair {pre, &p.hdr_pre}, std::pair {post, &p.hdr_post}}) {
+		VkComputePipelineCreateInfo create {};
+		create.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+		create.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		create.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+		create.stage.module = module;
+		create.stage.pName  = "main";
+		create.layout       = p.hdr_layout;
+		ok = ok && Vk().vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, target) == VK_SUCCESS;
+	}
+	Vk().vkDestroyShaderModule(device, pre, nullptr);
+	Vk().vkDestroyShaderModule(device, post, nullptr);
+	if (!ok) return fail("compute pipeline");
+	p.hdr_paper_nits = EnvFloat("KYTY_DLSS5_HDR_PAPER", p.hdr_paper_nits, 50.0f, 1000.0f);
+	p.hdr_knee       = EnvFloat("KYTY_DLSS5_HDR_KNEE", p.hdr_knee, 0.2f, 0.98f);
+	p.hdr_failed     = false;
+	p.hdr_ready      = true;
+	std::printf("NHL27DLSS5 status=hdr-ready paper=%.0f knee=%.2f\n", static_cast<double>(p.hdr_paper_nits),
+	            static_cast<double>(p.hdr_knee));
+	std::fflush(stdout);
+	return true;
+}
+
+// PRE: the staged PQ picture -> `target` (the model's input). POST: the staged picture + `target` (the model's
+// result) -> `target`, as HDR10. Both leave `target` in GENERAL.
+void RecordHdrDispatch(VkCommandBuffer cmd, VkPipeline pipeline, VkImageView target) {
+	auto& p = g_present;
+	const VkDescriptorImageInfo staged {VK_NULL_HANDLE, p.hdr_stage.view, VK_IMAGE_LAYOUT_GENERAL};
+	const VkDescriptorImageInfo dest {VK_NULL_HANDLE, target, VK_IMAGE_LAYOUT_GENERAL};
+	std::array<VkWriteDescriptorSet, 2> writes {};
+	writes[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[0].dstBinding      = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	writes[0].pImageInfo      = &staged;
+	writes[1]                 = writes[0];
+	writes[1].dstBinding      = 1;
+	writes[1].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	writes[1].pImageInfo      = &dest;
+	Vk().vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+	Vk().vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.hdr_layout, 0,
+	                               static_cast<uint32_t>(writes.size()), writes.data());
+	struct {
+		uint32_t width, height;
+		float    paper, knee;
+	} constants {p.size.width, p.size.height, p.hdr_paper_nits, p.hdr_knee};
+	Vk().vkCmdPushConstants(cmd, p.hdr_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+	Vk().vkCmdDispatch(cmd, (p.size.width + 7) / 8, (p.size.height + 7) / 8, 1);
+}
+
 // The timestamps of the slot about to be reused (kTimingSlots presents ago), then the 5 s line.
 void CollectTiming(GraphicContext& graphics, uint32_t slot) {
 	auto& p = g_present;
@@ -397,13 +527,15 @@ void CollectTiming(GraphicContext& graphics, uint32_t slot) {
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now >= p.next_report) {
 		p.next_report = now + std::chrono::seconds(5);
-		std::printf("NHL27DLSS5 ms=%.2f frames=%llu in 5 s\n",
+		std::printf("NHL27DLSS5 ms=%.2f frames=%llu in 5 s stale_skips=%llu\n",
 		            p.window_samples != 0 ? p.window_ms / p.window_samples : 0.0,
-		            static_cast<unsigned long long>(p.window_frames));
+		            static_cast<unsigned long long>(p.window_frames),
+		            static_cast<unsigned long long>(p.window_stale));
 		std::fflush(stdout);
 		p.window_ms      = 0;
 		p.window_samples = 0;
 		p.window_frames  = 0;
+		p.window_stale   = 0;
 	}
 }
 
@@ -519,6 +651,35 @@ void InputsSubmitted(bool submitted) {
 	g_shared.reset = g_shared.reset || g_shared.pending_reset;
 }
 
+// KYTY_DLSS5_HDR=1 (experimental): run the pass on HDR10 (PQ) pictures too. It was made for SDR pictures,
+// so how the model treats PQ-encoded values is untested; the result goes to the HDR swapchain as it comes.
+static bool HdrAllowed() {
+	static const bool allowed = [] {
+		const char* value = std::getenv("KYTY_DLSS5_HDR");
+		return value != nullptr && value[0] == '1';
+	}();
+	return allowed;
+}
+
+// KYTY_DLSS5_MAX_STALE=N (experimental): how many presents in a row may go by without new Super Resolution
+// inputs before the model is skipped (default 3, dlss5Math.h). Larger = the model keeps running through the
+// gaps of replays and cutscenes on the last depth and motion, instead of switching between the model's
+// picture and the raw one (each skip also clears the model's history). Menus still skip once it runs out.
+static uint32_t MaxStale() {
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_DLSS5_MAX_STALE");
+		if (text == nullptr || text[0] == '\0') return Dlss5Math::kMaxPresentsWithoutInputs;
+		char*      end    = nullptr;
+		const auto parsed = std::strtol(text, &end, 10);
+		if (end == text || *end != '\0' || parsed < 0) return Dlss5Math::kMaxPresentsWithoutInputs;
+		const auto limit = static_cast<uint32_t>(std::min<long>(parsed, 600));
+		std::printf("NHL27DLSS5 status=max-stale presents=%u\n", limit);
+		std::fflush(stdout);
+		return limit;
+	}();
+	return value;
+}
+
 PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const PresentSource& source) {
 	if (!Active()) return {};
 	auto& p = g_present;
@@ -538,7 +699,7 @@ PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const
 		p.reset_next = true;
 		return {};
 	}
-	if (source.hdr) {
+	if (source.hdr && !HdrAllowed()) {
 		if (!p.hdr_skip_logged) {
 			p.hdr_skip_logged = true;
 			std::printf("NHL27DLSS5 status=skip reason=hdr\n");
@@ -597,7 +758,9 @@ PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const
 		++p.presents_since_new;
 	}
 	p.reset_next = p.reset_next || reset;
-	if (!Dlss5Math::InputsFresh(p.presents_since_new) || source.hdr || source.blank) {
+	const bool stale = p.presents_since_new > MaxStale();
+	if (stale && !source.blank && !(source.hdr && !HdrAllowed())) ++p.window_stale;
+	if (stale || (source.hdr && !HdrAllowed()) || source.blank) {
 		p.reset_next = true;
 		return {};
 	}
@@ -605,6 +768,12 @@ PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const
 	if (inputs_size.width != p.size.width || inputs_size.height != p.size.height) return {};
 	if (!p.initialised && !Initialise(graphics, p.size)) return {};
 	if (g_failed.load(std::memory_order_relaxed)) return {};
+	// An HDR10 picture goes through the tone-map wrapper (gpu_dlss5_hdr.comp); without its helpers, no model.
+	const bool hdr_path = source.hdr;
+	if (hdr_path && !EnsureHdr(graphics)) {
+		p.reset_next = true;
+		return {};
+	}
 
 	const uint32_t slot = static_cast<uint32_t>(p.frames % kTimingSlots);
 	if (p.timing != VK_NULL_HANDLE) {
@@ -612,25 +781,43 @@ PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const
 		Vk().vkCmdResetQueryPool(cmd, p.timing, slot * 2, 2);
 		Vk().vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p.timing, slot * 2);
 	}
-	// The picture into the RGBA16F input (values unchanged: display-encoded 0..1).
-	const std::array<VkImageMemoryBarrier, 4> start = {
-	    ImageBarrier(p.input.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kAnyAccess,
-	                 VK_ACCESS_TRANSFER_WRITE_BIT),
+	// The picture into the RGBA16F input (values unchanged: display-encoded 0..1). An HDR10 picture goes into the
+	// staging image first; gpu_dlss5_hdr.comp makes the model's input from it.
+	std::array<VkImageMemoryBarrier, 5> start = {
+	    hdr_path ? ImageBarrier(p.input.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kAnyAccess, kAnyAccess)
+	             : ImageBarrier(p.input.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	                            kAnyAccess, VK_ACCESS_TRANSFER_WRITE_BIT),
 	    ImageBarrier(p.output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, kAnyAccess, kAnyAccess),
 	    ImageBarrier(depth.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kAnyAccess, kAnyAccess),
 	    ImageBarrier(motion.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, kAnyAccess, kAnyAccess),
+	    ImageBarrier(hdr_path ? p.hdr_stage.image : p.output.image, VK_IMAGE_LAYOUT_UNDEFINED,
+	                 hdr_path ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, kAnyAccess,
+	                 hdr_path ? VK_ACCESS_TRANSFER_WRITE_BIT : kAnyAccess),
 	};
+	// (The fifth barrier is the staging image's; an SDR picture does not use it.)
 	Vk().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
-	                          nullptr, 0, nullptr, static_cast<uint32_t>(start.size()), start.data());
+	                          nullptr, 0, nullptr, static_cast<uint32_t>(hdr_path ? start.size() : start.size() - 1),
+	                          start.data());
 	// The game's 4K picture in a smaller window shrinks here (linear), so the window blit is 1:1.
 	const VkImageBlit copy = FullBlit(source.extent, p.size);
-	Vk().vkCmdBlitImage(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.input.image,
-	                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy,
+	Vk().vkCmdBlitImage(cmd, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	                    hdr_path ? p.hdr_stage.image : p.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy,
 	                    CopyFilter(graphics, source.format, source.extent, p.size));
-	const VkImageMemoryBarrier to_model = ImageBarrier(p.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-	                                                   VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, kAnyAccess);
-	Vk().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
-	                          nullptr, 1, &to_model);
+	if (hdr_path) {
+		const VkImageMemoryBarrier staged = ImageBarrier(p.hdr_stage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                                                 VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, kAnyAccess);
+		Vk().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+		                          nullptr, 0, nullptr, 1, &staged);
+		RecordHdrDispatch(cmd, p.hdr_pre, p.input.view);
+		const VkMemoryBarrier made {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, kAnyAccess, kAnyAccess};
+		Vk().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+		                          &made, 0, nullptr, 0, nullptr);
+	} else {
+		const VkImageMemoryBarrier to_model = ImageBarrier(p.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                                                   VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, kAnyAccess);
+		Vk().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
+		                          nullptr, 0, nullptr, 1, &to_model);
+	}
 
 	const unsigned int width  = p.size.width;
 	const unsigned int height = p.size.height;
@@ -689,6 +876,13 @@ PresentResult RecordPresent(GraphicContext& graphics, VkCommandBuffer cmd, const
 		std::fflush(stdout);
 		Fail("the model refused to evaluate (" + Hex(evaluated) + ")");
 		return {};
+	}
+	if (hdr_path) {
+		// The model's result -> HDR10, in place (the output is rebuilt from scratch every present).
+		const VkMemoryBarrier evaluated {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, kAnyAccess, kAnyAccess};
+		Vk().vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+		                          &evaluated, 0, nullptr, 0, nullptr);
+		RecordHdrDispatch(cmd, p.hdr_post, p.output.view);
 	}
 	const VkImageMemoryBarrier to_blit = ImageBarrier(p.output.image, VK_IMAGE_LAYOUT_GENERAL,
 	                                                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, kAnyAccess,

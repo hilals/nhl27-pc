@@ -14,6 +14,8 @@
 #include "libs/systemService.h"
 #include "loader/symbolDatabase.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -216,6 +218,17 @@ SystemServiceGetDisplaySafeAreaInfo(SystemServiceDisplaySafeAreaInfo* info) {
 	return OK;
 }
 
+// Nits the game is told the display can show: KYTY_HDR_PEAK_NITS (the brightest highlight, default 1000) and
+// KYTY_HDR_FULLFRAME_NITS (the brightest the whole screen can be, default 80). Not read from the monitor.
+static float HdrLuminanceEnv(const char* name, float fallback, float low, float high) {
+	const char* text = std::getenv(name);
+	if (text == nullptr || text[0] == '\0') return fallback;
+	char*       end    = nullptr;
+	const float parsed = std::strtof(text, &end);
+	if (end == text || *end != '\0' || !(parsed >= low) || !(parsed <= high)) return fallback;
+	return parsed;
+}
+
 static int KYTY_SYSV_ABI
 SystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLuminance* luminance) {
 	PRINT_NAME();
@@ -225,9 +238,16 @@ SystemServiceGetHdrToneMapLuminance(SystemServiceHdrToneMapLuminance* luminance)
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
 	}
 
-	luminance->max_full_frame_tone_map_luminance = 80.0f;
-	luminance->max_tone_map_luminance            = 1000.0f;
+	luminance->max_full_frame_tone_map_luminance = HdrLuminanceEnv("KYTY_HDR_FULLFRAME_NITS", 80.0f, 20.0f, 10000.0f);
+	luminance->max_tone_map_luminance            = HdrLuminanceEnv("KYTY_HDR_PEAK_NITS", 1000.0f, 100.0f, 10000.0f);
 	luminance->min_tone_map_luminance            = 0.0f;
+	static bool logged                           = false;
+	if (!logged) { // once per run, so the log shows whether the game asks for the display's brightness
+		logged = true;
+		std::printf("NHL27HDR: game asked for display luminance, told peak=%g full-frame=%g nits\n",
+		            luminance->max_tone_map_luminance, luminance->max_full_frame_tone_map_luminance);
+		std::fflush(stdout);
+	}
 	Common::LightingApiTrace("GetHdrToneMapLuminance full=%g max=%g min=%g result=0",
 	    luminance->max_full_frame_tone_map_luminance, luminance->max_tone_map_luminance,
 	    luminance->min_tone_map_luminance);

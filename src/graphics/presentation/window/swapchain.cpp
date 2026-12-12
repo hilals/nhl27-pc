@@ -11,6 +11,7 @@
 #include "common/runtimeFlags.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
+#include "gpu_blit_shaders/gpu_sdr_to_hdr_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -365,6 +366,11 @@ private:
 	void Destroy();
 	[[nodiscard]] bool   WaitForAcquired();
 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
+	// SDR game picture on an HDR10 swapchain (hdr_enabled + a game that only renders SDR): the picture is
+	// blitted into a window-sized staging image, then drawn into the swapchain through gpu_sdr_to_hdr.frag.
+	[[nodiscard]] bool EnsureSdrToHdr();
+	void               DestroySdrToHdr();
+	void               DrawSdrToHdr(vk::CommandBuffer command);
 
 	WindowContext&   m_window;
 	vk::SwapchainKHR m_handle = nullptr;
@@ -391,6 +397,15 @@ private:
 	vk::PipelineLayout             m_overlay_layout      = nullptr;
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
 	vk::Sampler                    m_overlay_sampler     = nullptr;
+	vk::DescriptorSetLayout        m_sdr_hdr_descriptors = nullptr;
+	vk::PipelineLayout             m_sdr_hdr_layout      = nullptr;
+	vk::Pipeline                   m_sdr_hdr_pipeline    = nullptr;
+	vk::Sampler                    m_sdr_hdr_sampler     = nullptr;
+	vk::Image                      m_sdr_hdr_image       = nullptr;
+	vk::DeviceMemory               m_sdr_hdr_memory      = nullptr;
+	vk::ImageView                  m_sdr_hdr_view        = nullptr;
+	vk::Extent2D                   m_sdr_hdr_extent {};
+	bool                           m_sdr_hdr_failed      = false;
 	std::vector<std::unique_ptr<Fsr1>> m_fsr1;
 	std::string m_fsr1_status;
 	// Where the game image goes this frame (presentRect.h): the whole image, or a centred 16:9 box with bars.
@@ -700,6 +715,7 @@ void Swapchain::Destroy() {
 	m_overlay_layout      = nullptr;
 	m_overlay_descriptors = nullptr;
 	m_overlay_sampler     = nullptr;
+	DestroySdrToHdr();
 
 	for (const auto semaphore: m_image_acquired) {
 		if (semaphore != nullptr) {
@@ -866,6 +882,258 @@ bool Swapchain::PrepareSystemOverlay() {
 		m_system_overlay = std::make_unique<SystemOverlay>(m_window.graphic_ctx);
 	}
 	return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount());
+}
+
+// hdr_enabled with a game that only renders SDR: show the SDR picture as HDR10 instead of an SDR
+// picture. KYTY_SDR_TO_HDR=0 turns it off (the HDR swapchain is then used only for games that submit
+// a PQ picture themselves, as before). The look is tuned with KYTY_SDR_HDR_PAPER_WHITE (nits of SDR
+// white, default 220), KYTY_SDR_HDR_BOOST (extra gain of the brightest parts, default 1.5, 0 = none),
+// KYTY_SDR_HDR_POWER (default 3), KYTY_SDR_HDR_PEAK (nits, default 1000) and KYTY_SDR_HDR_GAMMA
+// (default 2.2, 0 = piecewise sRGB).
+static bool SdrToHdrWanted() {
+	static const bool wanted = [] {
+		const char* value = std::getenv("KYTY_SDR_TO_HDR");
+		return value == nullptr || value[0] != '0';
+	}();
+	return wanted && Config::HdrEnabled();
+}
+
+struct SdrToHdrSettings {
+	float paper_nits = 220.0f;
+	float boost      = 1.5f;
+	float power      = 3.0f;
+	float peak_nits  = 1000.0f;
+	float gamma      = 2.2f;
+};
+
+static float SdrToHdrEnv(const char* name, float fallback, float low, float high) {
+	const char* value = std::getenv(name);
+	if (value == nullptr) {
+		return fallback;
+	}
+	char*      end    = nullptr;
+	const auto parsed = std::strtof(value, &end);
+	return end == value || *end != '\0' || !std::isfinite(parsed) ? fallback : std::clamp(parsed, low, high);
+}
+
+static const SdrToHdrSettings& GetSdrToHdrSettings() {
+	static const SdrToHdrSettings settings = [] {
+		SdrToHdrSettings s;
+		s.paper_nits = SdrToHdrEnv("KYTY_SDR_HDR_PAPER_WHITE", s.paper_nits, 50.0f, 1000.0f);
+		s.boost      = SdrToHdrEnv("KYTY_SDR_HDR_BOOST", s.boost, 0.0f, 8.0f);
+		s.power      = SdrToHdrEnv("KYTY_SDR_HDR_POWER", s.power, 0.5f, 12.0f);
+		s.peak_nits  = SdrToHdrEnv("KYTY_SDR_HDR_PEAK", s.peak_nits, 100.0f, 10000.0f);
+		s.gamma      = SdrToHdrEnv("KYTY_SDR_HDR_GAMMA", s.gamma, 0.0f, 3.0f);
+		std::printf("NHL27HDR: SDR->HDR10 paper=%.0f boost=%.2f power=%.2f peak=%.0f gamma=%.2f\n", s.paper_nits,
+		            s.boost, s.power, s.peak_nits, s.gamma);
+		std::fflush(stdout);
+		return s;
+	}();
+	return settings;
+}
+
+void Swapchain::DestroySdrToHdr() {
+	auto device = m_window.graphic_ctx.device;
+	device.destroyPipeline(m_sdr_hdr_pipeline, nullptr);
+	device.destroyPipelineLayout(m_sdr_hdr_layout, nullptr);
+	device.destroyDescriptorSetLayout(m_sdr_hdr_descriptors, nullptr);
+	device.destroySampler(m_sdr_hdr_sampler, nullptr);
+	device.destroyImageView(m_sdr_hdr_view, nullptr);
+	device.destroyImage(m_sdr_hdr_image, nullptr);
+	device.freeMemory(m_sdr_hdr_memory, nullptr);
+	m_sdr_hdr_pipeline    = nullptr;
+	m_sdr_hdr_layout      = nullptr;
+	m_sdr_hdr_descriptors = nullptr;
+	m_sdr_hdr_sampler     = nullptr;
+	m_sdr_hdr_view        = nullptr;
+	m_sdr_hdr_image       = nullptr;
+	m_sdr_hdr_memory      = nullptr;
+	m_sdr_hdr_extent      = vk::Extent2D {};
+	m_sdr_hdr_failed      = false;
+}
+
+bool Swapchain::EnsureSdrToHdr() {
+	if (m_sdr_hdr_failed) {
+		return false;
+	}
+	auto&      graphics = m_window.graphic_ctx;
+	auto       device   = graphics.device;
+	const auto fail     = [&](const char* what) {
+        std::printf("NHL27HDR: SDR->HDR10 unavailable (%s); the SDR picture is shown as before\n", what);
+        std::fflush(stdout);
+        DestroySdrToHdr();
+        m_sdr_hdr_failed = true;
+        return false;
+	};
+	constexpr auto kStageFormat = vk::Format::eR16G16B16A16Sfloat;
+	if (m_sdr_hdr_image == nullptr || m_sdr_hdr_extent != m_extent) {
+		const auto required = vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear |
+		                      vk::FormatFeatureFlagBits::eBlitDst;
+		if ((graphics.physical_device.getFormatProperties(kStageFormat).optimalTilingFeatures & required) != required) {
+			return fail("staging format");
+		}
+		device.destroyImageView(m_sdr_hdr_view, nullptr);
+		device.destroyImage(m_sdr_hdr_image, nullptr);
+		device.freeMemory(m_sdr_hdr_memory, nullptr);
+		m_sdr_hdr_view   = nullptr;
+		m_sdr_hdr_image  = nullptr;
+		m_sdr_hdr_memory = nullptr;
+		vk::ImageCreateInfo info {};
+		info.imageType     = vk::ImageType::e2D;
+		info.format        = kStageFormat;
+		info.extent        = vk::Extent3D {m_extent.width, m_extent.height, 1};
+		info.mipLevels     = 1;
+		info.arrayLayers   = 1;
+		info.samples       = vk::SampleCountFlagBits::e1;
+		info.usage         = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
+		if (device.createImage(&info, nullptr, &m_sdr_hdr_image) != vk::Result::eSuccess) {
+			return fail("create image");
+		}
+		const auto requirements = device.getImageMemoryRequirements(m_sdr_hdr_image);
+		const auto properties   = graphics.physical_device.getMemoryProperties();
+		uint32_t   type         = 0;
+		for (; type < properties.memoryTypeCount; ++type) {
+			if ((requirements.memoryTypeBits & (1u << type)) != 0 &&
+			    (properties.memoryTypes[type].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+				break;
+			}
+		}
+		if (type == properties.memoryTypeCount) {
+			return fail("memory type");
+		}
+		vk::MemoryAllocateInfo allocation {};
+		allocation.allocationSize  = requirements.size;
+		allocation.memoryTypeIndex = type;
+		if (device.allocateMemory(&allocation, nullptr, &m_sdr_hdr_memory) != vk::Result::eSuccess ||
+		    device.bindImageMemory(m_sdr_hdr_image, m_sdr_hdr_memory, 0) != vk::Result::eSuccess) {
+			return fail("allocate memory");
+		}
+		vk::ImageViewCreateInfo view {};
+		view.image            = m_sdr_hdr_image;
+		view.viewType         = vk::ImageViewType::e2D;
+		view.format           = kStageFormat;
+		view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		if (device.createImageView(&view, nullptr, &m_sdr_hdr_view) != vk::Result::eSuccess) {
+			return fail("create image view");
+		}
+		m_sdr_hdr_extent = m_extent;
+	}
+	if (m_sdr_hdr_pipeline != nullptr) {
+		return true;
+	}
+	vk::SamplerCreateInfo sampler {};
+	sampler.magFilter    = vk::Filter::eLinear;
+	sampler.minFilter    = vk::Filter::eLinear;
+	sampler.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+	sampler.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+	sampler.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+	if (device.createSampler(&sampler, nullptr, &m_sdr_hdr_sampler) != vk::Result::eSuccess) {
+		return fail("sampler");
+	}
+	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eCombinedImageSampler, 1,
+	                                              vk::ShaderStageFlagBits::eFragment};
+	vk::DescriptorSetLayoutCreateInfo    descriptors {};
+	descriptors.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+	descriptors.bindingCount = 1;
+	descriptors.pBindings    = &binding;
+	if (device.createDescriptorSetLayout(&descriptors, nullptr, &m_sdr_hdr_descriptors) != vk::Result::eSuccess) {
+		return fail("descriptor layout");
+	}
+	const vk::PushConstantRange constants {vk::ShaderStageFlagBits::eFragment, 0, sizeof(SdrToHdrSettings)};
+	vk::PipelineLayoutCreateInfo layout {};
+	layout.setLayoutCount         = 1;
+	layout.pSetLayouts            = &m_sdr_hdr_descriptors;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges    = &constants;
+	if (device.createPipelineLayout(&layout, nullptr, &m_sdr_hdr_layout) != vk::Result::eSuccess) {
+		return fail("pipeline layout");
+	}
+	const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, device);
+	const auto fragment = CompileSPV(GPU_SDR_TO_HDR_SPV, device);
+	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+	stages[0].module = vertex;
+	stages[0].pName  = "main";
+	stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
+	stages[1].module = fragment;
+	stages[1].pName  = "main";
+	vk::PipelineVertexInputStateCreateInfo   vertex_input {};
+	vk::PipelineInputAssemblyStateCreateInfo assembly {};
+	assembly.topology = vk::PrimitiveTopology::eTriangleList;
+	vk::PipelineViewportStateCreateInfo viewport {};
+	viewport.viewportCount = 1;
+	viewport.scissorCount  = 1;
+	vk::PipelineRasterizationStateCreateInfo rasterization {};
+	rasterization.lineWidth = 1.0f;
+	vk::PipelineMultisampleStateCreateInfo multisample {};
+	multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+	vk::PipelineColorBlendAttachmentState attachment {};
+	attachment.blendEnable    = VK_FALSE;
+	attachment.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+	                            vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+	vk::PipelineColorBlendStateCreateInfo blend {};
+	blend.attachmentCount = 1;
+	blend.pAttachments    = &attachment;
+	const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+	vk::PipelineDynamicStateCreateInfo dynamic {};
+	dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+	dynamic.pDynamicStates    = dynamic_states.data();
+	vk::PipelineRenderingCreateInfo rendering {};
+	rendering.colorAttachmentCount    = 1;
+	rendering.pColorAttachmentFormats = &m_format;
+	vk::GraphicsPipelineCreateInfo create {};
+	create.pNext               = &rendering;
+	create.stageCount          = static_cast<uint32_t>(stages.size());
+	create.pStages             = stages.data();
+	create.pVertexInputState   = &vertex_input;
+	create.pInputAssemblyState = &assembly;
+	create.pViewportState      = &viewport;
+	create.pRasterizationState = &rasterization;
+	create.pMultisampleState   = &multisample;
+	create.pColorBlendState    = &blend;
+	create.pDynamicState       = &dynamic;
+	create.layout              = m_sdr_hdr_layout;
+	const auto result = device.createGraphicsPipelines(nullptr, 1, &create, nullptr, &m_sdr_hdr_pipeline);
+	device.destroyShaderModule(fragment, nullptr);
+	device.destroyShaderModule(vertex, nullptr);
+	if (result != vk::Result::eSuccess) {
+		return fail("pipeline");
+	}
+	std::printf("NHL27HDR: SDR->HDR10 ready (%ux%u, swapchain format %d)\n", m_extent.width, m_extent.height,
+	            static_cast<int>(m_format));
+	std::fflush(stdout);
+	return true;
+}
+
+void Swapchain::DrawSdrToHdr(vk::CommandBuffer command) {
+	const vk::DescriptorImageInfo image {m_sdr_hdr_sampler, m_sdr_hdr_view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	vk::WriteDescriptorSet        write {};
+	write.dstBinding      = 0;
+	write.descriptorCount = 1;
+	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+	write.pImageInfo      = &image;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_sdr_hdr_layout, 0, 1, &write);
+	const auto& settings = GetSdrToHdrSettings();
+	command.pushConstants(m_sdr_hdr_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(settings), &settings);
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_sdr_hdr_pipeline);
+	vk::RenderingAttachmentInfo attachment {};
+	attachment.imageView   = m_image_views[m_image_index];
+	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+	attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
+	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	vk::RenderingInfo rendering {};
+	rendering.renderArea.extent    = m_extent;
+	rendering.layerCount           = 1;
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachments    = &attachment;
+	command.beginRendering(&rendering);
+	const vk::Rect2D   scissor {{0, 0}, m_extent};
+	const vk::Viewport viewport {0.0f, 0.0f, static_cast<float>(m_extent.width), static_cast<float>(m_extent.height),
+	                             0.0f, 1.0f};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &scissor);
+	command.draw(3, 1, 0, 0);
+	command.endRendering();
 }
 
 void Swapchain::DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer) {
@@ -1042,7 +1310,9 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	command.InvalidateDynamicState();
 	auto       vk_command      = command.Handle();
 	const bool draw_overlay    = overlay.frame != nullptr;
-	const bool draw_attachment = draw_overlay || draw_system_overlay;
+	// An SDR picture on the HDR10 swapchain goes through the staging image and gpu_sdr_to_hdr.frag.
+	const bool upconvert       = m_hdr_active && source != nullptr && !source->hdr && SdrToHdrWanted() && EnsureSdrToHdr();
+	const bool draw_attachment = draw_overlay || draw_system_overlay || upconvert;
 	vk::Image blit_source = source ? source->image.image : vk::Image {};
 	vk::Extent2D blit_extent = source ? vk::Extent2D {source->image.extent.width, source->image.extent.height} : vk::Extent2D {};
 	// Keep the game's aspect (16:9) in a window of another shape: a centred box, black bars (presentRect.h).
@@ -1065,7 +1335,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	}
 	// DLSS 5 works at the image's box size (or the picture's): its result is blitted from its own size.
 	const auto dlss5 = source != nullptr
-	                       ? RecordDlss5(command, *source, m_hdr_active, m_format, content_extent, m_window.graphic_ctx)
+	                       ? RecordDlss5(command, *source, m_hdr_active && !upconvert, m_format, content_extent, m_window.graphic_ctx)
 	                       : Dlss5::PresentResult {};
 	if (dlss5.image != VK_NULL_HANDLE) {
 		blit_source = dlss5.image;
@@ -1160,12 +1430,22 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
 	                           nullptr, 0, nullptr, 1, &to_transfer);
 
+	// The picture's destination: the swapchain image, or the staging image of the SDR->HDR10 pass.
+	const vk::Image blit_target = upconvert ? m_sdr_hdr_image : m_images[m_image_index];
+	if (upconvert) {
+		vk::ImageMemoryBarrier stage_to_transfer = to_transfer;
+		stage_to_transfer.image                  = m_sdr_hdr_image;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eTransfer,
+		                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0, nullptr, 0,
+		                           nullptr, 1, &stage_to_transfer);
+	}
 	if (source != nullptr && bars) {
 		// Black bars: the parts of the window outside the image box must not show an older frame.
 		const vk::ClearColorValue black {};
-		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, &black, 1,
+		vk_command.clearColorImage(blit_target, vk::ImageLayout::eTransferDstOptimal, &black, 1,
 		                           &to_transfer.subresourceRange);
 		vk::ImageMemoryBarrier cleared = to_transfer;
+		cleared.image                  = blit_target;
 		cleared.srcAccessMask          = vk::AccessFlagBits::eTransferWrite;
 		cleared.oldLayout              = vk::ImageLayout::eTransferDstOptimal;
 		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer,
@@ -1190,8 +1470,18 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		region.dstOffsets[1].y               = static_cast<int>(content.y + content.height);
 		region.dstOffsets[1].z               = 1;
 		vk_command.blitImage(blit_source, vk::ImageLayout::eTransferSrcOptimal,
-		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
+		                     blit_target, vk::ImageLayout::eTransferDstOptimal, 1,
 		                     &region, vk::Filter::eLinear);
+		if (upconvert) {
+			vk::ImageMemoryBarrier stage_to_read = to_transfer;
+			stage_to_read.image                  = m_sdr_hdr_image;
+			stage_to_read.srcAccessMask          = vk::AccessFlagBits::eTransferWrite;
+			stage_to_read.dstAccessMask          = vk::AccessFlagBits::eShaderRead;
+			stage_to_read.oldLayout              = vk::ImageLayout::eTransferDstOptimal;
+			stage_to_read.newLayout              = vk::ImageLayout::eShaderReadOnlyOptimal;
+			vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader,
+			                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1, &stage_to_read);
+		}
 	} else {
 		const vk::ClearColorValue black {};
 		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
@@ -1221,6 +1511,17 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
 	                           &to_present);
 	if (draw_attachment) {
+		if (upconvert) {
+			DrawSdrToHdr(vk_command.Direct());
+			if (draw_overlay || draw_system_overlay) {
+				to_present.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
+				to_present.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
+				vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                           vk::PipelineStageFlagBits::eColorAttachmentOutput,
+				                           vk::DependencyFlagBits::eByRegion, 0, nullptr, 0, nullptr, 1,
+				                           &to_present);
+			}
+		}
 		if (draw_overlay) {
 			DrawOverlay(vk_command.Direct(), overlay);
 			if (draw_system_overlay) {
@@ -1439,6 +1740,16 @@ static void PrintGuestMemoryLine() {
 	            mb(peak_direct), mb(commit.system_used), mb(commit.system_limit), mb(commit.process));
 }
 
+// KYTY_MEM_PERIOD_S=n (1..30, diagnostic): seconds between NHL27MEM lines (default 30). The line is checked
+// once per frame-time window, so the shortest real period is about 5 s. Read at program start, so the
+// function that prints the line keeps its control flow (PGO profile).
+static int MemPeriodSeconds() {
+	const char* value = std::getenv("KYTY_MEM_PERIOD_S");
+	const long  n     = value != nullptr ? std::strtol(value, nullptr, 10) : 30;
+	return n >= 1 && n <= 30 ? static_cast<int>(n) : 30;
+}
+static const int g_mem_period_s = MemPeriodSeconds();
+
 static void TrackPresentInterval(const GraphicContext& graphics) {
 	static std::vector<float> window_ms;
 	static auto               last         = std::chrono::steady_clock::now();
@@ -1486,7 +1797,7 @@ static void TrackPresentInterval(const GraphicContext& graphics) {
 	// buffers (count, bytes, largest created since the last line, out-of-memory retries), to tell
 	// a leak (bytes keep rising) from one oversized buffer.
 	static auto last_mem = now;
-	if (now - last_mem >= std::chrono::seconds(30)) {
+	if (now - last_mem >= std::chrono::seconds(g_mem_period_s)) {
 		last_mem = now;
 		const auto stats = BufferCacheMemoryStats();
 		std::printf("NHL27MEM t=%llu vram_used_mb=%llu budget_mb=%llu buffers=%llu buffer_mb=%llu largest_mb=%llu "
@@ -1617,7 +1928,7 @@ void Presenter::Impl::Present() {
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
 	const auto* main_frame = layers[0].frame;
 	const bool hdr_changed = main_frame != nullptr && !main_frame->blank &&
-	                         swapchain.SetHdr(main_frame->hdr);
+	                         swapchain.SetHdr(main_frame->hdr || SdrToHdrWanted());
 	// Minimized (0x0 surface): no present and no swapchain recreate every frame.
 	if (swapchain.SkipWhileMinimized()) {
 		return;
