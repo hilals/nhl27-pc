@@ -1,0 +1,72 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// DLSS 5 on an HDR10 (PQ) picture. The model was made for SDR pictures (display-encoded 0..1), so:
+//   PRE : PQ picture -> a tone-mapped SDR-looking picture, the model's input.
+//   POST: the model's result -> back to HDR10, with the highlights the tone map took away put back by the
+//         per-pixel gain of the ORIGINAL picture (the model keeps the picture's layout, so its result and
+//         the original line up pixel for pixel).
+// Midtones pass through untouched (the tone map is linear up to the knee), so the model sees the same
+// brightness as in SDR and the processed / unprocessed frames match, which is what stops the flashing.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D hdr_picture;                // the PQ picture at the pass's size
+layout(binding = 1, rgba16f) uniform image2D target;              // PRE: model input (write); POST: model result (read + write)
+
+layout(push_constant) uniform Settings {
+	uvec2 size;
+	float paper_nits; // luminance that maps to 1.0 before tone mapping
+	float knee;       // linear below this (in paper-white units after division), compressed above
+} s;
+
+const float M1 = 2610.0 / 16384.0;
+const float M2 = 2523.0 / 32.0;
+const float C1 = 3424.0 / 4096.0;
+const float C2 = 2413.0 / 128.0;
+const float C3 = 2392.0 / 128.0;
+
+vec3 PqToNits(vec3 e) {
+	vec3 p = pow(clamp(e, 0.0, 1.0), vec3(1.0 / M2));
+	return 10000.0 * pow(max(p - C1, 0.0) / (C2 - C3 * p), vec3(1.0 / M1));
+}
+
+vec3 NitsToPq(vec3 nits) {
+	vec3 p = pow(clamp(nits, 0.0, 10000.0) / 10000.0, vec3(M1));
+	return pow((C1 + C2 * p) / (1.0 + C3 * p), vec3(M2));
+}
+
+const mat3 REC2020_TO_709 = mat3(1.660491, -0.124550, -0.018151,
+                                 -0.587641, 1.132900, -0.100579,
+                                 -0.072850, -0.008349, 1.118730);
+const mat3 REC709_TO_2020 = mat3(0.627404, 0.069097, 0.016391,
+                                 0.329283, 0.919540, 0.088013,
+                                 0.043313, 0.011362, 0.895595);
+
+// Identity up to the knee, then an exponential roll-off that never reaches 1 (so nothing clips).
+float ToneMap(float x) {
+	float k = s.knee;
+	return x <= k ? x : k + (1.0 - k) * (1.0 - exp(-(x - k) / (1.0 - k)));
+}
+
+const float GAMMA = 2.2;
+
+void main() {
+	ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+	if (c.x >= int(s.size.x) || c.y >= int(s.size.y)) {
+		return;
+	}
+	vec3 pq      = texelFetch(hdr_picture, c, 0).rgb;
+	vec3 linear  = max(REC2020_TO_709 * (PqToNits(pq) / s.paper_nits), 0.0);
+	float luma   = dot(linear, vec3(0.2126, 0.7152, 0.0722));
+	float mapped = ToneMap(luma);
+#ifdef PRE
+	vec3 sdr = luma > 1e-6 ? linear * (mapped / luma) : linear;
+	imageStore(target, c, vec4(pow(clamp(sdr, 0.0, 1.0), vec3(1.0 / GAMMA)), 1.0));
+#else
+	vec3 model = pow(clamp(imageLoad(target, c).rgb, 0.0, 1.0), vec3(GAMMA));
+	float gain = luma > 1e-6 ? luma / max(mapped, 1e-6) : 1.0;
+	vec3 hdr   = REC709_TO_2020 * (model * gain) * s.paper_nits;
+	imageStore(target, c, vec4(NitsToPq(hdr), 1.0));
+#endif
+}
