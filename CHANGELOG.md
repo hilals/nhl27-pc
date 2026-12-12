@@ -11,8 +11,9 @@ Newest first. Download: [the release page](../../releases/latest).
   (`KYTY_DLSS5_MAX_STALE`, 30 instead of 3).
 - 📺 **Display brightness the game is told** is now a setting (`KYTY_HDR_PEAK_NITS`, `KYTY_HDR_FULLFRAME_NITS`), and the log
   shows when the game asks for it.
-- ✨ Still included from the earlier fork build: no white sparkles in cutscenes, packed game folders are read directly, and two
-  performance defaults. Everything else is the official v0.60.0.
+- ✨ Still included from the earlier fork build: no white sparkles in cutscenes and packed game folders are read directly. The
+  two performance defaults of the earlier fork build are no longer set, since v0.60.0 runs well without them. Everything else
+  is the official v0.60.0.
 
 ## v0.60.0
 

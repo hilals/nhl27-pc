@@ -38,8 +38,6 @@ nothing about how you play changes. HDR is off until you switch it on.
 - **Use your game folder as it is.** If your NHL 27 files come as packed files (`ampr_zstd.index` plus `ampr_zstd-001.pak`,
   `-002.pak` and so on), Faceoff can now read them directly. You no longer have to unpack them first, which saves time and
   disk space.
-- **Steadier play out of the box.** Two behind-the-scenes performance settings are switched on by default. They were
-  tuned on my PC, so results on yours may differ; they can be changed in the build's `cfgGlobal.json`.
 
 **How to get it**
 - **Easiest:** download `Faceoff-nhl27-hilals-v0.60.0-full.zip` from the [latest release](../../releases/latest), unzip it
@@ -61,7 +59,7 @@ again, then judge. Tested on one PC (RTX 4090, one OLED monitor).
 **Technical details.** The sparkles came from the light-list compute shader `0x0d5af17fcd6f6392`, which assumes its 64 lanes
 run in lockstep. The emulator runs them as 32-lane halves, and NVIDIA GPUs do not keep halves in step, so the list came out
 wrong. A workgroup barrier before that shader's shared-memory reads and adds fixes it (`KYTY_DBG_LDS_BARRIER=0` turns it
-off). The performance defaults are `KYTY_ASYNC_SUBMIT=1` and a 512 KiB `KYTY_READBACK_WINDOW_KIB`. HDR is the existing
+off). HDR is the existing
 `--hdr` flag (add it to `extra_args` in the build's `cfgGlobal.json`). New keys: `KYTY_DLSS5_HDR=1` (run DLSS 5 on HDR
 pictures; `0` skips it as before), `KYTY_DLSS5_MAX_STALE` (presents DLSS 5 may go without new motion data before it pauses,
 default 30, the official value is 3), `KYTY_DLSS5_HDR_PAPER` (nits treated as white for the model, default 203) and
