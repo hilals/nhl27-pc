@@ -2,6 +2,18 @@
 
 Newest first. Download: [the release page](../../releases/latest).
 
+## v0.60.0-hilals (unofficial fork build)
+
+- 🌈 **HDR.** With Windows HDR on and `--hdr` set (the new HDR Settings window does it), NHL 27 shows a real HDR10 picture.
+- 🧠 **DLSS 5 on HDR pictures.** The DLSS 5 pass no longer skips HDR frames: the picture is mapped to a normal range for the
+  model and the highlights are restored afterwards (`KYTY_DLSS5_HDR`, `KYTY_DLSS5_HDR_PAPER`, `KYTY_DLSS5_HDR_KNEE`).
+- 🎞 **No more on/off flashing in replays and cutscenes.** DLSS 5 keeps running through short gaps in motion data
+  (`KYTY_DLSS5_MAX_STALE`, 30 instead of 3).
+- 📺 **Display brightness the game is told** is now a setting (`KYTY_HDR_PEAK_NITS`, `KYTY_HDR_FULLFRAME_NITS`), and the log
+  shows when the game asks for it.
+- ✨ Still included from the earlier fork build: no white sparkles in cutscenes, packed game folders are read directly, and two
+  performance defaults. Everything else is the official v0.60.0.
+
 ## v0.60.0
 
 - 🎮 **Frame generation: no lost card when it switches on.** On one player's PC the graphics card was lost (the game

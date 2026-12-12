@@ -20,11 +20,18 @@ Support the development, updates and maintenance: **[Buy me a coffee](https://ko
 
 ## 🔧 About this fork
 
-**What is this?** An unofficial version of [Faceoff](https://github.com/MatusRiedl/nhl27-pc-faceoff) v0.55.1 that fixes
-a visual bug and adds two conveniences. Everything else is the official Faceoff, so if you already use it, nothing about
-how you play changes.
+**What is this?** An unofficial version of [Faceoff](https://github.com/MatusRiedl/nhl27-pc-faceoff) v0.60.0 that fixes
+a visual bug and adds HDR and a few conveniences. Everything else is the official Faceoff, so if you already use it,
+nothing about how you play changes. HDR is off until you switch it on.
 
 **What you get**
+- **HDR.** NHL 27 sends a real HDR10 picture when the emulator reports an HDR display. Switch it on with the small
+  **HDR Settings** window (see below). It needs Windows HDR turned on for your screen and works best fullscreen (windowed
+  HDR cost about 10 fps in tests).
+- **DLSS 5 together with HDR.** The official build skips the DLSS 5 pass while HDR is on. This version runs it on HDR
+  pictures: the picture is brought to a normal brightness range for the model, then the highlights are put back. DLSS 5 also
+  keeps running through the gaps in replays and cutscenes instead of switching on and off, which removed the dark and bright
+  flashing seen there.
 - **No more white sparkles.** In the official build, bright white specks flicker on the ice and boards in cutscenes: the
   intro, line changes, goal celebrations and replays. This version removes them. (It was a timing bug in how one lighting
   step is run on the graphics card. Seen and fixed on an NVIDIA RTX 4090; other cards are untested.)
@@ -35,18 +42,32 @@ how you play changes.
   tuned on my PC, so results on yours may differ; they can be changed in the build's `cfgGlobal.json`.
 
 **How to get it**
-- **Easiest:** download `Faceoff-nhl27-hilals-v0.55.1-full.zip` from the [latest release](../../releases/latest), unzip it
+- **Easiest:** download `Faceoff-nhl27-hilals-v0.60.0-full.zip` from the [latest release](../../releases/latest), unzip it
   anywhere and run `Faceoff.exe`. It already includes the launcher and has this version selected.
-- **Already use Faceoff?** Download `nhl27-hilals-v0.55.1-fix-only.zip`, unzip it into Faceoff's `builds` folder and pick
+- **Already use Faceoff?** Download `nhl27-hilals-v0.60.0-fix-only.zip`, unzip it into Faceoff's `builds` folder and pick
   `nhl27-hilals` under **Emulator build**. Your settings stay as they are, and you can switch back any time.
 
+**Turning HDR on.** Turn on Windows HDR for your screen (Settings, System, Display, Use HDR). Then double-click
+`HDR Settings.cmd` in the Faceoff folder (it is in the full zip; with the fix-only zip, download `HDR-Settings.zip` from the
+release and put its two files next to `Faceoff.exe`). Tick **Enable HDR** and press **Save**; it takes effect the next time
+you start the game. The window can also set how bright the game thinks your screen is. On my OLED monitor the brightness
+rose and fell during play in its Peak 1000 HDR mode (most likely the monitor's own dimming for large bright areas, such as
+the ice) and was steady in TrueBlack 400, so if you see that, try your monitor's HDR mode first. Without Windows HDR the
+game should stay in normal SDR (by the code; I have not tested it on a PC with HDR off).
+
 The first start on a new build compiles shaders and can stutter for a few minutes. Play a bit, close the game, start it
-again, then judge. Tested on one PC (RTX 4090).
+again, then judge. Tested on one PC (RTX 4090, one OLED monitor).
 
 **Technical details.** The sparkles came from the light-list compute shader `0x0d5af17fcd6f6392`, which assumes its 64 lanes
 run in lockstep. The emulator runs them as 32-lane halves, and NVIDIA GPUs do not keep halves in step, so the list came out
 wrong. A workgroup barrier before that shader's shared-memory reads and adds fixes it (`KYTY_DBG_LDS_BARRIER=0` turns it
-off). The performance defaults are `KYTY_ASYNC_SUBMIT=1` and a 512 KiB `KYTY_READBACK_WINDOW_KIB`.
+off). The performance defaults are `KYTY_ASYNC_SUBMIT=1` and a 512 KiB `KYTY_READBACK_WINDOW_KIB`. HDR is the existing
+`--hdr` flag (add it to `extra_args` in the build's `cfgGlobal.json`). New keys: `KYTY_DLSS5_HDR=1` (run DLSS 5 on HDR
+pictures; `0` skips it as before), `KYTY_DLSS5_MAX_STALE` (presents DLSS 5 may go without new motion data before it pauses,
+default 30, the official value is 3), `KYTY_DLSS5_HDR_PAPER` (nits treated as white for the model, default 203) and
+`KYTY_DLSS5_HDR_KNEE` (default 0.80), and `KYTY_HDR_PEAK_NITS` / `KYTY_HDR_FULLFRAME_NITS` (the display brightness the game is
+told, default 1000 and 80). An SDR to HDR10 conversion for games that stay SDR (`KYTY_SDR_TO_HDR`) is included but NHL 27
+does not need it.
 
 If it is useful to you, you can support my work: **[ko-fi.com/hishak](https://ko-fi.com/hishak)**. Faceoff itself is the
 work of its original author: **[ko-fi.com/iksperial](https://ko-fi.com/iksperial)**.
